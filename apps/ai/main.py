@@ -1,4 +1,5 @@
 from dotenv import load_dotenv
+from langfuse import get_client
 
 from livekit import agents, rtc
 from livekit.agents import (
@@ -53,6 +54,8 @@ import time
 
 APP_DIR = Path(__file__).resolve().parent
 load_dotenv(APP_DIR / ".env")
+
+langfuse = get_client()
 
 API_PORT = int(os.getenv("AI_API_PORT", "5555"))
 DEFAULT_SYSTEM_PROMPT = (
@@ -514,6 +517,33 @@ async def entrypoint(ctx: JobContext):
         ivr_detection=config["ivr_navigation_enabled"],
         preemptive_generation=config.get("preemptive_generation", True),
     )
+
+    from livekit.agents import metrics as lk_metrics
+
+    call_trace = langfuse.start_observation(
+        as_type="span",
+        name="voice-call",
+        input={"room": ctx.room.name, "agent_id": call_context.get("agent_id")},
+    )
+
+    @session.on("metrics_collected")
+    def on_metrics_collected(ev):
+        m = ev.metrics
+        if isinstance(m, lk_metrics.LLMMetrics):
+            gen = call_trace.start_observation(
+                as_type="generation",
+                name="llm-response",
+                model=config.get("llm_model", "unknown"),
+            )
+            gen.update(
+                usage_details={
+                    "input": getattr(m, "prompt_tokens", None),
+                    "output": getattr(m, "completion_tokens", None),
+                },
+                metadata={"ttft": getattr(m, "ttft", None)},
+            )
+            gen.end()
+
     call_start_time = datetime.now(timezone.utc)
     live_transcript_publisher = LiveTranscriptPublisher(
         config=config,
@@ -607,11 +637,24 @@ async def entrypoint(ctx: JobContext):
                 redact_sensitive(str(error)),
             )
         if preview_mode:
+            call_trace.end()
+            langfuse.flush()
             return
         try:
             await call_finalizer.finalize()
+            transcript = transcript_collector.read()
+            call_trace.update(output={"turns": len(transcript)})
+            langfuse.create_score(
+                trace_id=call_trace.trace_id,
+                name="call-completed",
+                value=1,
+                comment=f"{len(transcript)} turns",
+            )
         except Exception as error:
             logger.error("[CALL_LOG] Failed to finalize completed call: {}", redact_sensitive(str(error)))
+        finally:
+            call_trace.end()
+            langfuse.flush()
 
     if hasattr(ctx, "add_shutdown_callback"):
         ctx.add_shutdown_callback(unified_shutdown_hook)
